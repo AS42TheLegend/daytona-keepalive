@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check and resume Frankfurt VPS
+      - name: Check and restore Frankfurt VPS
         shell: bash
         env:
           DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
@@ -27,62 +27,69 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$DAYTONA_API_KEY" ]; then
-            echo "::error::Missing DAYTONA_API_KEY secret"
-            exit 1
-          fi
-
           API="https://api.daytona.com/sandboxes/$SANDBOX_ID"
           AUTH="Authorization: Bearer $DAYTONA_API_KEY"
 
           echo "Checking Daytona VPS..."
 
-          INFO=$(curl -fsS \
-            -H "$AUTH" \
-            "$API")
-
+          INFO=$(curl -fsS -H "$AUTH" "$API")
           STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
-          echo "Current status: $STATE"
+          echo "Current state: $STATE"
 
           case "$STATE" in
 
             running)
-              echo "VPS is already running."
+              echo "VPS already running. No action needed."
               exit 0
               ;;
 
             paused)
-              echo "VPS is paused. Resuming..."
+              echo "Paused VPS detected."
+              echo "Resuming saved memory and processes..."
 
               curl -fsS -X POST \
                 -H "$AUTH" \
                 "$API/resume"
+              ;;
 
-              echo "Waiting for VPS to resume..."
+            stopped)
+              echo "Stopped VPS detected."
+              echo "Performing cold start from persistent disk..."
 
-              READY=false
+              curl -fsS -X POST \
+                -H "$AUTH" \
+                "$API/start"
+              ;;
 
-              for attempt in $(seq 1 10); do
+            starting|resuming)
+              echo "VPS is already starting."
+              ;;
 
-                INFO=$(curl -fsS \
-                  -H "$AUTH" \
-                  --get \
-                  --data-urlencode "wait=running" \
-                  --data-urlencode "timeout_ms=60000" \
-                  "$API")
+            pausing|stopping)
+              echo "VPS is transitioning."
+              echo "Waiting for a stable state..."
 
+              for attempt in $(seq 1 60); do
+                sleep 10
+
+                INFO=$(curl -fsS -H "$AUTH" "$API")
                 STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
-                echo "Attempt $attempt: $STATE"
-
-                if [ "$STATE" = "running" ]; then
-                  READY=true
-                  break
-                fi
-
                 case "$STATE" in
-                  pausing|resuming|starting)
+                  running)
+                    echo "VPS is running."
+                    exit 0
+                    ;;
+                  paused)
+                    curl -fsS -X POST -H "$AUTH" "$API/resume"
+                    break
+                    ;;
+                  stopped)
+                    curl -fsS -X POST -H "$AUTH" "$API/start"
+                    break
+                    ;;
+                  pausing|stopping)
                     continue
                     ;;
                   *)
@@ -90,42 +97,95 @@ jobs:
                     exit 1
                     ;;
                 esac
-
               done
-
-              if [ "$READY" != true ]; then
-                echo "::error::VPS did not become ready within 10 minutes."
-                exit 1
-              fi
-
-              echo "Renewing 23-hour lifecycle timer..."
-
-              curl -fsS -X PATCH \
-                -H "$AUTH" \
-                -H "Content-Type: application/json" \
-                -d '{
-                  "timeout_seconds": 82800,
-                  "on_timeout": "pause"
-                }' \
-                "$API/lifecycle-policy"
-
-              echo "VPS resumed successfully!"
               ;;
 
-            pausing|resuming|starting|stopping)
-              echo "VPS is transitioning."
-              echo "Will check again on the next run."
-              ;;
-
-            stopped)
-              echo "::error::VPS is stopped, not paused."
-              echo "A cold start would lose its saved running memory."
+            deleted)
+              echo "::error::Sandbox has been deleted."
               exit 1
               ;;
 
             *)
-              echo "::error::Unknown VPS status: $STATE"
+              echo "::error::Unexpected sandbox state: $STATE"
               exit 1
               ;;
-
           esac
+
+          echo "Waiting for VPS to become running..."
+
+          READY=false
+
+          for attempt in $(seq 1 60); do
+            INFO=$(curl -fsS -H "$AUTH" "$API")
+            STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+            echo "Attempt $attempt: $STATE"
+
+            if [ "$STATE" = "running" ]; then
+              READY=true
+              break
+            fi
+
+            if [ "$STATE" = "error" ]; then
+              echo "::error::Daytona reported an error."
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          if [ "$READY" != true ]; then
+            echo "::error::VPS did not start within 10 minutes."
+            exit 1
+          fi
+
+          echo "Renewing 23-hour lifecycle..."
+
+          curl -fsS -X PATCH \
+            -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"timeout_seconds":82800,"on_timeout":"pause"}' \
+            "$API/lifecycle-policy"
+
+          echo "Getting desktop connection details..."
+
+          INFO=$(curl -fsS -H "$AUTH" "$API")
+          TOOLBOX=$(jq -er '.toolbox_proxy_url' <<< "$INFO")
+
+          echo "Creating temporary desktop access token..."
+
+          TOKEN_JSON=$(curl -fsS -X POST \
+            -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"operations":["desktop"],"ports":[],"ttl_seconds":3600}' \
+            "$API/access-token")
+
+          DESKTOP_TOKEN=$(jq -er '.access_token' <<< "$TOKEN_JSON")
+
+          echo "Checking existing VNC desktop..."
+
+          if DESKTOP_STATUS=$(curl -fsS \
+            "$TOOLBOX/$SANDBOX_ID/computeruse/status" \
+            -H "Authorization: Bearer $DESKTOP_TOKEN" 2>/dev/null); then
+
+            DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$DESKTOP_STATUS")
+
+          else
+            DESKTOP="not-ready"
+          fi
+
+          if [ "$DESKTOP" != "ready" ]; then
+            echo "Starting XFCE, Xvfb and VNC..."
+
+            curl -fsS -X POST \
+              "$TOOLBOX/$SANDBOX_ID/computeruse/start" \
+              -H "Authorization: Bearer $DESKTOP_TOKEN"
+
+            echo "VNC startup requested."
+          else
+            echo "Existing desktop preserved."
+          fi
+
+          unset DESKTOP_TOKEN TOKEN_JSON
+
+          echo "Daytona VPS restoration completed!"
