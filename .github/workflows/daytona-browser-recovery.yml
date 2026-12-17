@@ -43,9 +43,8 @@ jobs:
               -H "$AUTH" "$API"
           }
 
-          COLD_START=false
+          WAIT_FOR_RUNNING=false
           LAUNCH_FIREFOX=false
-          ACTION="none"
 
           echo "================================"
           echo "DAYTONA FIREFOX VPS RECOVERY"
@@ -64,59 +63,107 @@ jobs:
 
             paused)
               echo "Paused VPS detected."
-              echo "Restoring saved memory..."
+              echo "Restoring saved memory and processes..."
 
               curl -fsS -X POST \
                 -H "$AUTH" \
                 "$API/resume"
 
-              ACTION="resume"
+              WAIT_FOR_RUNNING=true
               ;;
 
             stopped)
               echo "Stopped VPS detected."
-              echo "Starting persistent sandbox..."
+              echo "Starting persistent sandbox from disk..."
 
               curl -fsS -X POST \
                 -H "$AUTH" \
                 "$API/start"
 
-              ACTION="start"
-              COLD_START=true
+              WAIT_FOR_RUNNING=true
               LAUNCH_FIREFOX=true
+              ;;
+
+            assigned|pending|booting|creating|queued|starting)
+              echo "VPS is already provisioning or starting."
+
+              WAIT_FOR_RUNNING=true
+              LAUNCH_FIREFOX=true
+              ;;
+
+            resuming)
+              echo "VPS is already resuming."
+
+              WAIT_FOR_RUNNING=true
               ;;
 
             pausing|stopping)
               echo "VPS is transitioning."
-              echo "Will retry on the next scheduled check."
+              echo "Will retry on the next scheduled run."
               exit 0
               ;;
 
-            starting|resuming)
-              echo "VPS is already starting."
+            failed|lost|error|deleted|destroying|deleting)
+              echo "::error::VPS is in an unrecoverable or terminal state: $STATE"
+              exit 1
               ;;
 
             *)
-              echo "::error::Unexpected sandbox state: $STATE"
+              echo "::error::Unknown VPS state: $STATE"
               exit 1
               ;;
 
           esac
 
-          # Wait until the VPS is running.
+          # Wait using Daytona's official long-poll endpoint.
 
-          if [ "$ACTION" != "none" ]; then
+          if [ "$WAIT_FOR_RUNNING" = true ]; then
 
-            echo "Waiting for VPS startup..."
+            echo "Waiting for Daytona provisioning..."
 
             READY=false
 
-            for attempt in $(seq 1 90); do
+            for attempt in $(seq 1 15); do
 
-              INFO=$(get_sandbox)
+              echo "Long-poll attempt $attempt/15..."
+
+              BODY_FILE=$(mktemp)
+
+              HTTP_CODE=$(curl -sS \
+                --get \
+                -H "$AUTH" \
+                --data-urlencode "wait=running" \
+                --data-urlencode "timeout_ms=60000" \
+                -o "$BODY_FILE" \
+                -w "%{http_code}" \
+                "$API" || true)
+
+              if [ "$HTTP_CODE" != "200" ]; then
+                echo "Daytona returned HTTP $HTTP_CODE."
+
+                cat "$BODY_FILE"
+
+                rm -f "$BODY_FILE"
+
+                case "$HTTP_CODE" in
+                  422|429|500|502|503|504|000)
+                    echo "Retrying provisioning check..."
+                    sleep 10
+                    continue
+                    ;;
+                  *)
+                    echo "::error::Unexpected Daytona API response."
+                    exit 1
+                    ;;
+                esac
+              fi
+
+              INFO=$(cat "$BODY_FILE")
+              rm -f "$BODY_FILE"
+
               STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
-              echo "Attempt $attempt: $STATE"
+              echo "Daytona status: $STATE"
 
               if [ "$STATE" = "running" ]; then
                 READY=true
@@ -124,25 +171,28 @@ jobs:
               fi
 
               case "$STATE" in
-                error|deleted)
-                  echo "::error::Sandbox unavailable: $STATE"
+                queued|creating|pending|assigned|starting|booting|resuming)
+                  echo "Still provisioning. Continuing to wait..."
+                  ;;
+                pausing|stopping|paused|stopped|failed|lost|deleted|error)
+                  echo "::error::Sandbox reached unexpected state: $STATE"
                   exit 1
+                  ;;
+                *)
+                  echo "Waiting for the next status update."
                   ;;
               esac
 
-              sleep 10
             done
 
             if [ "$READY" != true ]; then
-              echo "::error::VPS startup timed out."
+              echo "::error::VPS did not reach running within 15 minutes."
               exit 1
             fi
 
-            echo "VPS is running."
+            echo "VPS is now running."
 
-            # Renew the 23-hour lifecycle.
-
-            echo "Renewing lifecycle timer..."
+            echo "Renewing 23-hour lifecycle timer..."
 
             curl -fsS -X PATCH \
               -H "$AUTH" \
@@ -153,32 +203,9 @@ jobs:
               }' \
               "$API/lifecycle-policy"
 
-          elif [ "$STATE" = "starting" ] || [ "$STATE" = "resuming" ]; then
-
-            echo "Waiting for existing startup..."
-
-            READY=false
-
-            for attempt in $(seq 1 90); do
-              INFO=$(get_sandbox)
-              STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
-
-              if [ "$STATE" = "running" ]; then
-                READY=true
-                break
-              fi
-
-              sleep 10
-            done
-
-            if [ "$READY" != true ]; then
-              echo "::error::VPS did not become ready."
-              exit 1
-            fi
-
           fi
 
-          # Retrieve the toolbox endpoint.
+          # Retrieve toolbox connection.
 
           INFO=$(get_sandbox)
 
@@ -187,11 +214,11 @@ jobs:
 
           DESKTOP_API="$TOOLBOX/$SANDBOX_ID/computeruse"
 
-          echo "Toolbox connection obtained."
+          echo "Toolbox connection ready."
 
-          # Generate restricted desktop access token.
+          # Create temporary desktop access token.
 
-          echo "Generating desktop token..."
+          echo "Generating desktop access token..."
 
           TOKEN_JSON=$(curl -fsS -X POST \
             -H "$AUTH" \
@@ -209,9 +236,9 @@ jobs:
 
           DESKTOP_AUTH="Authorization: Bearer $DESKTOP_TOKEN"
 
-          # Check existing desktop.
+          # Check VNC status.
 
-          echo "Checking XFCE/VNC status..."
+          echo "Checking XFCE and VNC..."
 
           if STATUS_JSON=$(curl -fsS \
             -H "$DESKTOP_AUTH" \
@@ -220,24 +247,19 @@ jobs:
             DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
 
           else
-            DESKTOP="not_started"
+            DESKTOP="not_ready"
           fi
 
-          echo "Desktop: $DESKTOP"
+          echo "Desktop state: $DESKTOP"
 
-          # Start desktop if necessary.
+          # Start VNC if necessary.
 
-          if [ "$DESKTOP" = "not_started" ] || [ "$DESKTOP" = "failed" ]; then
+          if [ "$DESKTOP" != "ready" ]; then
 
             echo "Starting XFCE, Xvfb and VNC..."
 
             curl -fsS -X POST \
               -H "$DESKTOP_AUTH" \
-              -H "Content-Type: application/json" \
-              -d '{
-                "environment": "xfce",
-                "resolution": "1280x720"
-              }' \
               "$DESKTOP_API/start"
 
             LAUNCH_FIREFOX=true
@@ -250,13 +272,17 @@ jobs:
 
           for attempt in $(seq 1 30); do
 
-            STATUS_JSON=$(curl -fsS \
+            if STATUS_JSON=$(curl -fsS \
               -H "$DESKTOP_AUTH" \
-              "$DESKTOP_API/status")
+              "$DESKTOP_API/status" 2>/dev/null); then
 
-            DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
+              DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
 
-            echo "Desktop attempt $attempt: $DESKTOP"
+            else
+              DESKTOP="starting"
+            fi
+
+            echo "Desktop attempt $attempt/30: $DESKTOP"
 
             if [ "$DESKTOP" = "ready" ]; then
               DESKTOP_READY=true
@@ -269,20 +295,23 @@ jobs:
             fi
 
             sleep 5
+
           done
 
           if [ "$DESKTOP_READY" != true ]; then
-            echo "::error::VNC desktop did not become ready."
+            echo "::error::VNC desktop failed to become ready."
             exit 1
           fi
 
           echo "VNC desktop is ready."
 
-          # Launch Firefox after a cold start or new desktop startup.
+          # Launch Firefox after a cold start.
 
           if [ "$LAUNCH_FIREFOX" = true ]; then
 
-            echo "Checking whether Firefox is already open..."
+            echo "Checking existing Firefox windows..."
+
+            sleep 5
 
             if WINDOWS=$(curl -fsS \
               -H "$DESKTOP_AUTH" \
@@ -327,7 +356,7 @@ jobs:
               curl -fsS -X POST \
                 -H "$DESKTOP_AUTH" \
                 -H "Content-Type: application/json" \
-                -d '{"key":"enter"}' \
+                -d '{"key":"enter","modifiers":[]}' \
                 "$DESKTOP_API/keyboard/key"
 
               sleep 10
@@ -345,7 +374,7 @@ jobs:
           unset DESKTOP_TOKEN TOKEN_JSON DESKTOP_AUTH
 
           echo "================================"
-          echo "RECOVERY COMPLETE"
+          echo "RECOVERY COMPLETED SUCCESSFULLY"
           echo "VPS: RUNNING"
           echo "VNC: READY"
           echo "FIREFOX: STARTED OR PRESERVED"
