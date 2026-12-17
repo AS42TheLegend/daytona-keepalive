@@ -1,5 +1,5 @@
 
-name: Daytona Browser VPS Recovery - REST API
+name: Daytona Browser VPS Recovery
 
 on:
   schedule:
@@ -15,12 +15,12 @@ concurrency:
 
 jobs:
   recover:
-    name: Recover Frankfurt VPS
+    name: Recover Firefox VPS
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
-      - name: Recover sandbox and restore VNC
+      - name: Recover VPS, VNC and Firefox
         shell: bash
 
         env:
@@ -34,37 +34,37 @@ jobs:
           AUTH="Authorization: Bearer $DAYTONA_API_KEY"
 
           if [ -z "$DAYTONA_API_KEY" ]; then
-            echo "::error::DAYTONA_API_KEY is missing."
+            echo "::error::Missing DAYTONA_API_KEY."
             exit 1
           fi
 
           get_sandbox() {
             curl -fsS --retry 3 --retry-delay 2 \
-              -H "$AUTH" \
-              "$API"
+              -H "$AUTH" "$API"
           }
 
-          echo "=================================="
-          echo " DAYTONA BROWSER VPS RECOVERY"
-          echo "=================================="
+          COLD_START=false
+          LAUNCH_FIREFOX=false
+          ACTION="none"
+
+          echo "================================"
+          echo "DAYTONA FIREFOX VPS RECOVERY"
+          echo "================================"
 
           INFO=$(get_sandbox)
           STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
-          echo "Initial state: $STATE"
-
-          ACTION="none"
+          echo "Current state: $STATE"
 
           case "$STATE" in
 
             running)
-              echo "VPS is running."
-              echo "Checking desktop..."
+              echo "VPS already running."
               ;;
 
             paused)
-              echo "Paused sandbox detected."
-              echo "Restoring saved memory and processes..."
+              echo "Paused VPS detected."
+              echo "Restoring saved memory..."
 
               curl -fsS -X POST \
                 -H "$AUTH" \
@@ -74,38 +74,40 @@ jobs:
               ;;
 
             stopped)
-              echo "Stopped sandbox detected."
-              echo "Starting from persistent disk..."
+              echo "Stopped VPS detected."
+              echo "Starting persistent sandbox..."
 
               curl -fsS -X POST \
                 -H "$AUTH" \
                 "$API/start"
 
               ACTION="start"
+              COLD_START=true
+              LAUNCH_FIREFOX=true
               ;;
 
-            pausing|stopping|starting|resuming|pending|creating|queued|booting|assigned)
-              echo "Sandbox is transitioning."
-              echo "Skipping this check. Next run will retry."
+            pausing|stopping)
+              echo "VPS is transitioning."
+              echo "Will retry on the next scheduled check."
               exit 0
               ;;
 
-            deleted)
-              echo "::error::Sandbox has been deleted."
-              exit 1
+            starting|resuming)
+              echo "VPS is already starting."
               ;;
 
             *)
-              echo "::error::Unknown sandbox state: $STATE"
+              echo "::error::Unexpected sandbox state: $STATE"
               exit 1
               ;;
+
           esac
 
-          # Wait until the sandbox is running after a recovery action.
+          # Wait until the VPS is running.
 
           if [ "$ACTION" != "none" ]; then
 
-            echo "Waiting for sandbox to become ready..."
+            echo "Waiting for VPS startup..."
 
             READY=false
 
@@ -123,7 +125,7 @@ jobs:
 
               case "$STATE" in
                 error|deleted)
-                  echo "::error::Sandbox entered state: $STATE"
+                  echo "::error::Sandbox unavailable: $STATE"
                   exit 1
                   ;;
               esac
@@ -132,15 +134,15 @@ jobs:
             done
 
             if [ "$READY" != true ]; then
-              echo "::error::Sandbox did not start within 15 minutes."
+              echo "::error::VPS startup timed out."
               exit 1
             fi
 
-            echo "Sandbox is running."
+            echo "VPS is running."
 
-            # Re-arm the 23-hour pause timer only after recovery.
+            # Renew the 23-hour lifecycle.
 
-            echo "Renewing lifecycle policy..."
+            echo "Renewing lifecycle timer..."
 
             curl -fsS -X PATCH \
               -H "$AUTH" \
@@ -151,20 +153,45 @@ jobs:
               }' \
               "$API/lifecycle-policy"
 
+          elif [ "$STATE" = "starting" ] || [ "$STATE" = "resuming" ]; then
+
+            echo "Waiting for existing startup..."
+
+            READY=false
+
+            for attempt in $(seq 1 90); do
+              INFO=$(get_sandbox)
+              STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+              if [ "$STATE" = "running" ]; then
+                READY=true
+                break
+              fi
+
+              sleep 10
+            done
+
+            if [ "$READY" != true ]; then
+              echo "::error::VPS did not become ready."
+              exit 1
+            fi
+
           fi
 
-          # Get the current toolbox URL.
+          # Retrieve the toolbox endpoint.
 
           INFO=$(get_sandbox)
 
           TOOLBOX=$(jq -er '.toolbox_proxy_url' <<< "$INFO")
           TOOLBOX="${TOOLBOX%/}"
 
-          echo "Toolbox URL retrieved."
+          DESKTOP_API="$TOOLBOX/$SANDBOX_ID/computeruse"
 
-          # Mint a temporary, sandbox-scoped desktop token.
+          echo "Toolbox connection obtained."
 
-          echo "Creating desktop access token..."
+          # Generate restricted desktop access token.
+
+          echo "Generating desktop token..."
 
           TOKEN_JSON=$(curl -fsS -X POST \
             -H "$AUTH" \
@@ -178,17 +205,13 @@ jobs:
 
           DESKTOP_TOKEN=$(jq -er '.access_token' <<< "$TOKEN_JSON")
 
-          # Prevent the temporary token from appearing in Actions logs.
-
           echo "::add-mask::$DESKTOP_TOKEN"
 
           DESKTOP_AUTH="Authorization: Bearer $DESKTOP_TOKEN"
 
-          # Check whether VNC is already running.
+          # Check existing desktop.
 
-          DESKTOP_API="$TOOLBOX/$SANDBOX_ID/computeruse"
-
-          echo "Checking desktop status..."
+          echo "Checking XFCE/VNC status..."
 
           if STATUS_JSON=$(curl -fsS \
             -H "$DESKTOP_AUTH" \
@@ -197,26 +220,31 @@ jobs:
             DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
 
           else
-            DESKTOP="not_ready"
+            DESKTOP="not_started"
           fi
 
-          echo "Desktop state: $DESKTOP"
+          echo "Desktop: $DESKTOP"
 
-          if [ "$DESKTOP" != "ready" ]; then
+          # Start desktop if necessary.
 
-            echo "Starting XFCE and VNC..."
+          if [ "$DESKTOP" = "not_started" ] || [ "$DESKTOP" = "failed" ]; then
+
+            echo "Starting XFCE, Xvfb and VNC..."
 
             curl -fsS -X POST \
               -H "$DESKTOP_AUTH" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "environment": "xfce",
+                "resolution": "1280x720"
+              }' \
               "$DESKTOP_API/start"
 
-          else
-
-            echo "Desktop already running. Preserving session."
+            LAUNCH_FIREFOX=true
 
           fi
 
-          # Wait for VNC to become ready.
+          # Wait for desktop readiness.
 
           DESKTOP_READY=false
 
@@ -243,16 +271,82 @@ jobs:
             sleep 5
           done
 
-          unset DESKTOP_TOKEN TOKEN_JSON DESKTOP_AUTH
-
           if [ "$DESKTOP_READY" != true ]; then
             echo "::error::VNC desktop did not become ready."
             exit 1
           fi
 
-          echo "=================================="
-          echo " VPS RECOVERY SUCCESSFUL"
-          echo " Sandbox: $SANDBOX_ID"
-          echo " Desktop: READY"
-          echo " VNC: RUNNING"
-          echo "=================================="
+          echo "VNC desktop is ready."
+
+          # Launch Firefox after a cold start or new desktop startup.
+
+          if [ "$LAUNCH_FIREFOX" = true ]; then
+
+            echo "Checking whether Firefox is already open..."
+
+            if WINDOWS=$(curl -fsS \
+              -H "$DESKTOP_AUTH" \
+              "$DESKTOP_API/display/windows" 2>/dev/null); then
+
+              TITLES=$(jq -r \
+                '[.windows[]?.title // ""] | join(" ")' \
+                <<< "$WINDOWS")
+
+            else
+              TITLES=""
+            fi
+
+            if grep -qiE 'firefox|mozilla' <<< "$TITLES"; then
+
+              echo "Firefox is already open."
+
+            else
+
+              echo "Opening XFCE application launcher..."
+
+              curl -fsS -X POST \
+                -H "$DESKTOP_AUTH" \
+                -H "Content-Type: application/json" \
+                -d '{"keys":"alt+f2"}' \
+                "$DESKTOP_API/keyboard/hotkey"
+
+              sleep 2
+
+              echo "Typing Firefox..."
+
+              curl -fsS -X POST \
+                -H "$DESKTOP_AUTH" \
+                -H "Content-Type: application/json" \
+                -d '{"text":"firefox"}' \
+                "$DESKTOP_API/keyboard/type"
+
+              sleep 1
+
+              echo "Launching Firefox..."
+
+              curl -fsS -X POST \
+                -H "$DESKTOP_AUTH" \
+                -H "Content-Type: application/json" \
+                -d '{"key":"enter"}' \
+                "$DESKTOP_API/keyboard/key"
+
+              sleep 10
+
+              echo "Firefox launch requested."
+
+            fi
+
+          else
+
+            echo "Preserving existing Firefox session."
+
+          fi
+
+          unset DESKTOP_TOKEN TOKEN_JSON DESKTOP_AUTH
+
+          echo "================================"
+          echo "RECOVERY COMPLETE"
+          echo "VPS: RUNNING"
+          echo "VNC: READY"
+          echo "FIREFOX: STARTED OR PRESERVED"
+          echo "================================"
