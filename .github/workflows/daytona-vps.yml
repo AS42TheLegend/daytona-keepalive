@@ -18,85 +18,83 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install Daytona CLI v2
-        env:
-          DAYTONA_INSTALL_DIR: ${{ runner.temp }}/daytona-bin
+      - name: Install Daytona CLI v2.15.0
         run: |
           set -euo pipefail
 
-          mkdir -p "$DAYTONA_INSTALL_DIR"
+          mkdir -p "$RUNNER_TEMP/daytona-bin"
 
           curl -fsSL \
             https://github.com/daytona/clients/releases/latest/download/install.sh \
-            | sh
+            | sh -s -- \
+                --version 2.15.0 \
+                --dir "$RUNNER_TEMP/daytona-bin"
 
-          echo "$DAYTONA_INSTALL_DIR" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/daytona-bin" >> "$GITHUB_PATH"
 
-          test -x "$DAYTONA_INSTALL_DIR/daytona"
+          "$RUNNER_TEMP/daytona-bin/daytona" version
+
+      - name: Authenticate Daytona
+        env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          daytona login \
+            --token "$DAYTONA_API_KEY" \
+            --api-url https://api.daytona.com
 
       - name: Check and resume Frankfurt VPS
         env:
-          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
           SANDBOX_ID: sbx_Mo9hsiUSKU4wZet391dhvW-eu-central-fra-1
 
         run: |
           set -euo pipefail
 
-          if [ -z "$DAYTONA_API_KEY" ]; then
-            echo "::error::DAYTONA_API_KEY secret is missing."
-            exit 1
-          fi
-
-          echo "Checking Daytona sandbox..."
+          echo "Checking Daytona VPS..."
 
           INFO=$(daytona sandbox get "$SANDBOX_ID" --output json)
 
           STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
-          echo "Current state: $STATE"
+          echo "Current status: $STATE"
 
           case "$STATE" in
 
             running)
               echo "VPS is already running."
-              echo "Nothing to do."
               exit 0
               ;;
 
             paused)
-              echo "VPS is paused."
-              echo "Resuming preserved desktop..."
+              echo "VPS is paused. Resuming..."
 
               daytona sandbox resume "$SANDBOX_ID" --timeout 10m
 
-              echo "Resetting 23-hour lifecycle timer..."
+              daytona sandbox wait "$SANDBOX_ID" \
+                --for running \
+                --timeout 10m
+
+              echo "Resetting lifecycle timer..."
 
               daytona sandbox update "$SANDBOX_ID" \
                 --lifecycle-timeout 23h \
                 --on-lifecycle-timeout pause
 
-              echo "Checking final status..."
-
-              daytona sandbox get "$SANDBOX_ID" --output json \
-                | jq '{id, status, lifecycle_policy}'
-
-              echo "VPS successfully resumed!"
+              echo "VPS resumed successfully!"
               ;;
 
             pausing|resuming|starting|stopping)
-              echo "VPS is transitioning."
-              echo "Will check again on the next scheduled run."
+              echo "VPS is transitioning. Skipping."
               ;;
 
             stopped)
               echo "::error::VPS is stopped, not paused."
-              echo "Manual cold start required; running memory cannot be restored."
               exit 1
               ;;
 
             *)
-              echo "::error::Unexpected sandbox state: $STATE"
+              echo "::error::Unknown VPS status: $STATE"
               exit 1
               ;;
-
           esac
