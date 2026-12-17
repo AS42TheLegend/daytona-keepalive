@@ -19,6 +19,14 @@ jobs:
 
     steps:
 
+      - name: Verify workflow version
+        run: |
+          echo "REST_ONLY_WORKFLOW_V3"
+          echo "Branch: $GITHUB_REF"
+          echo "Commit: $GITHUB_SHA"
+          echo "Workflow: $GITHUB_WORKFLOW_REF"
+    
+
       - name: Identify workflow version
         shell: bash
         run: |
