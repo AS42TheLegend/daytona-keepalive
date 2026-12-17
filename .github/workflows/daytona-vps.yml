@@ -18,42 +18,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install Daytona CLI v2.15.0
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$RUNNER_TEMP/daytona-bin"
-
-          curl -fsSL \
-            https://github.com/daytona/clients/releases/latest/download/install.sh \
-            | sh -s -- \
-                --version 2.15.0 \
-                --dir "$RUNNER_TEMP/daytona-bin"
-
-          echo "$RUNNER_TEMP/daytona-bin" >> "$GITHUB_PATH"
-
-          "$RUNNER_TEMP/daytona-bin/daytona" version
-
-      - name: Authenticate Daytona
+      - name: Check and resume Frankfurt VPS
+        shell: bash
         env:
           DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
-        run: |
-          set -euo pipefail
-
-          daytona login \
-            --token "$DAYTONA_API_KEY" \
-            --api-url https://api.daytona.com
-
-      - name: Check and resume Frankfurt VPS
-        env:
           SANDBOX_ID: sbx_Mo9hsiUSKU4wZet391dhvW-eu-central-fra-1
 
         run: |
           set -euo pipefail
 
+          if [ -z "$DAYTONA_API_KEY" ]; then
+            echo "::error::Missing DAYTONA_API_KEY secret"
+            exit 1
+          fi
+
+          API="https://api.daytona.com/sandboxes/$SANDBOX_ID"
+          AUTH="Authorization: Bearer $DAYTONA_API_KEY"
+
           echo "Checking Daytona VPS..."
 
-          INFO=$(daytona sandbox get "$SANDBOX_ID" --output json)
+          INFO=$(curl -fsS \
+            -H "$AUTH" \
+            "$API")
 
           STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
 
@@ -69,27 +55,71 @@ jobs:
             paused)
               echo "VPS is paused. Resuming..."
 
-              daytona sandbox resume "$SANDBOX_ID" --timeout 10m
+              curl -fsS -X POST \
+                -H "$AUTH" \
+                "$API/resume"
 
-              daytona sandbox wait "$SANDBOX_ID" \
-                --for running \
-                --timeout 10m
+              echo "Waiting for VPS to resume..."
 
-              echo "Resetting lifecycle timer..."
+              READY=false
 
-              daytona sandbox update "$SANDBOX_ID" \
-                --lifecycle-timeout 23h \
-                --on-lifecycle-timeout pause
+              for attempt in $(seq 1 10); do
+
+                INFO=$(curl -fsS \
+                  -H "$AUTH" \
+                  --get \
+                  --data-urlencode "wait=running" \
+                  --data-urlencode "timeout_ms=60000" \
+                  "$API")
+
+                STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+                echo "Attempt $attempt: $STATE"
+
+                if [ "$STATE" = "running" ]; then
+                  READY=true
+                  break
+                fi
+
+                case "$STATE" in
+                  pausing|resuming|starting)
+                    continue
+                    ;;
+                  *)
+                    echo "::error::Unexpected state: $STATE"
+                    exit 1
+                    ;;
+                esac
+
+              done
+
+              if [ "$READY" != true ]; then
+                echo "::error::VPS did not become ready within 10 minutes."
+                exit 1
+              fi
+
+              echo "Renewing 23-hour lifecycle timer..."
+
+              curl -fsS -X PATCH \
+                -H "$AUTH" \
+                -H "Content-Type: application/json" \
+                -d '{
+                  "timeout_seconds": 82800,
+                  "on_timeout": "pause"
+                }' \
+                "$API/lifecycle-policy"
 
               echo "VPS resumed successfully!"
               ;;
 
             pausing|resuming|starting|stopping)
-              echo "VPS is transitioning. Skipping."
+              echo "VPS is transitioning."
+              echo "Will check again on the next run."
               ;;
 
             stopped)
               echo "::error::VPS is stopped, not paused."
+              echo "A cold start would lose its saved running memory."
               exit 1
               ;;
 
@@ -97,4 +127,5 @@ jobs:
               echo "::error::Unknown VPS status: $STATE"
               exit 1
               ;;
+
           esac
