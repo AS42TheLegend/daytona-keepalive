@@ -18,6 +18,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+
+      - name: Identify workflow version
+        shell: bash
+        run: |
+          echo "Workflow: $GITHUB_WORKFLOW_REF"
+          echo "Workflow SHA: $GITHUB_WORKFLOW_SHA"
+          echo "Branch: $GITHUB_REF"
+          echo "Commit: $GITHUB_SHA"
+    
       - name: Check and restore Frankfurt VPS
         shell: bash
         env:
