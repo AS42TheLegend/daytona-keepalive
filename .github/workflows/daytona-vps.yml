@@ -1,0 +1,102 @@
+
+name: Daytona VPS Auto Resume
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daytona-browser-vps
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Daytona CLI v2
+        env:
+          DAYTONA_INSTALL_DIR: ${{ runner.temp }}/daytona-bin
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$DAYTONA_INSTALL_DIR"
+
+          curl -fsSL \
+            https://github.com/daytona/clients/releases/latest/download/install.sh \
+            | sh
+
+          echo "$DAYTONA_INSTALL_DIR" >> "$GITHUB_PATH"
+
+          test -x "$DAYTONA_INSTALL_DIR/daytona"
+
+      - name: Check and resume Frankfurt VPS
+        env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+          SANDBOX_ID: sbx_Mo9hsiUSKU4wZet391dhvW-eu-central-fra-1
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DAYTONA_API_KEY" ]; then
+            echo "::error::DAYTONA_API_KEY secret is missing."
+            exit 1
+          fi
+
+          echo "Checking Daytona sandbox..."
+
+          INFO=$(daytona sandbox get "$SANDBOX_ID" --output json)
+
+          STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+          echo "Current state: $STATE"
+
+          case "$STATE" in
+
+            running)
+              echo "VPS is already running."
+              echo "Nothing to do."
+              exit 0
+              ;;
+
+            paused)
+              echo "VPS is paused."
+              echo "Resuming preserved desktop..."
+
+              daytona sandbox resume "$SANDBOX_ID" --timeout 10m
+
+              echo "Resetting 23-hour lifecycle timer..."
+
+              daytona sandbox update "$SANDBOX_ID" \
+                --lifecycle-timeout 23h \
+                --on-lifecycle-timeout pause
+
+              echo "Checking final status..."
+
+              daytona sandbox get "$SANDBOX_ID" --output json \
+                | jq '{id, status, lifecycle_policy}'
+
+              echo "VPS successfully resumed!"
+              ;;
+
+            pausing|resuming|starting|stopping)
+              echo "VPS is transitioning."
+              echo "Will check again on the next scheduled run."
+              ;;
+
+            stopped)
+              echo "::error::VPS is stopped, not paused."
+              echo "Manual cold start required; running memory cannot be restored."
+              exit 1
+              ;;
+
+            *)
+              echo "::error::Unexpected sandbox state: $STATE"
+              exit 1
+              ;;
+
+          esac
