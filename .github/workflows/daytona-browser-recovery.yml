@@ -1,0 +1,258 @@
+
+name: Daytona Browser VPS Recovery - REST API
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daytona-browser-vps
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    name: Recover Frankfurt VPS
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Recover sandbox and restore VNC
+        shell: bash
+
+        env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+          SANDBOX_ID: sbx_Mo9hsiUSKU4wZet391dhvW-eu-central-fra-1
+
+        run: |
+          set -Eeuo pipefail
+
+          API="https://api.daytona.com/sandboxes/$SANDBOX_ID"
+          AUTH="Authorization: Bearer $DAYTONA_API_KEY"
+
+          if [ -z "$DAYTONA_API_KEY" ]; then
+            echo "::error::DAYTONA_API_KEY is missing."
+            exit 1
+          fi
+
+          get_sandbox() {
+            curl -fsS --retry 3 --retry-delay 2 \
+              -H "$AUTH" \
+              "$API"
+          }
+
+          echo "=================================="
+          echo " DAYTONA BROWSER VPS RECOVERY"
+          echo "=================================="
+
+          INFO=$(get_sandbox)
+          STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+          echo "Initial state: $STATE"
+
+          ACTION="none"
+
+          case "$STATE" in
+
+            running)
+              echo "VPS is running."
+              echo "Checking desktop..."
+              ;;
+
+            paused)
+              echo "Paused sandbox detected."
+              echo "Restoring saved memory and processes..."
+
+              curl -fsS -X POST \
+                -H "$AUTH" \
+                "$API/resume"
+
+              ACTION="resume"
+              ;;
+
+            stopped)
+              echo "Stopped sandbox detected."
+              echo "Starting from persistent disk..."
+
+              curl -fsS -X POST \
+                -H "$AUTH" \
+                "$API/start"
+
+              ACTION="start"
+              ;;
+
+            pausing|stopping|starting|resuming|pending|creating|queued|booting|assigned)
+              echo "Sandbox is transitioning."
+              echo "Skipping this check. Next run will retry."
+              exit 0
+              ;;
+
+            deleted)
+              echo "::error::Sandbox has been deleted."
+              exit 1
+              ;;
+
+            *)
+              echo "::error::Unknown sandbox state: $STATE"
+              exit 1
+              ;;
+          esac
+
+          # Wait until the sandbox is running after a recovery action.
+
+          if [ "$ACTION" != "none" ]; then
+
+            echo "Waiting for sandbox to become ready..."
+
+            READY=false
+
+            for attempt in $(seq 1 90); do
+
+              INFO=$(get_sandbox)
+              STATE=$(jq -r '.status // "unknown"' <<< "$INFO")
+
+              echo "Attempt $attempt: $STATE"
+
+              if [ "$STATE" = "running" ]; then
+                READY=true
+                break
+              fi
+
+              case "$STATE" in
+                error|deleted)
+                  echo "::error::Sandbox entered state: $STATE"
+                  exit 1
+                  ;;
+              esac
+
+              sleep 10
+            done
+
+            if [ "$READY" != true ]; then
+              echo "::error::Sandbox did not start within 15 minutes."
+              exit 1
+            fi
+
+            echo "Sandbox is running."
+
+            # Re-arm the 23-hour pause timer only after recovery.
+
+            echo "Renewing lifecycle policy..."
+
+            curl -fsS -X PATCH \
+              -H "$AUTH" \
+              -H "Content-Type: application/json" \
+              -d '{
+                "timeout_seconds": 82800,
+                "on_timeout": "pause"
+              }' \
+              "$API/lifecycle-policy"
+
+          fi
+
+          # Get the current toolbox URL.
+
+          INFO=$(get_sandbox)
+
+          TOOLBOX=$(jq -er '.toolbox_proxy_url' <<< "$INFO")
+          TOOLBOX="${TOOLBOX%/}"
+
+          echo "Toolbox URL retrieved."
+
+          # Mint a temporary, sandbox-scoped desktop token.
+
+          echo "Creating desktop access token..."
+
+          TOKEN_JSON=$(curl -fsS -X POST \
+            -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "operations": ["desktop"],
+              "ports": [],
+              "ttl_seconds": 3600
+            }' \
+            "$API/access-token")
+
+          DESKTOP_TOKEN=$(jq -er '.access_token' <<< "$TOKEN_JSON")
+
+          # Prevent the temporary token from appearing in Actions logs.
+
+          echo "::add-mask::$DESKTOP_TOKEN"
+
+          DESKTOP_AUTH="Authorization: Bearer $DESKTOP_TOKEN"
+
+          # Check whether VNC is already running.
+
+          DESKTOP_API="$TOOLBOX/$SANDBOX_ID/computeruse"
+
+          echo "Checking desktop status..."
+
+          if STATUS_JSON=$(curl -fsS \
+            -H "$DESKTOP_AUTH" \
+            "$DESKTOP_API/status" 2>/dev/null); then
+
+            DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
+
+          else
+            DESKTOP="not_ready"
+          fi
+
+          echo "Desktop state: $DESKTOP"
+
+          if [ "$DESKTOP" != "ready" ]; then
+
+            echo "Starting XFCE and VNC..."
+
+            curl -fsS -X POST \
+              -H "$DESKTOP_AUTH" \
+              "$DESKTOP_API/start"
+
+          else
+
+            echo "Desktop already running. Preserving session."
+
+          fi
+
+          # Wait for VNC to become ready.
+
+          DESKTOP_READY=false
+
+          for attempt in $(seq 1 30); do
+
+            STATUS_JSON=$(curl -fsS \
+              -H "$DESKTOP_AUTH" \
+              "$DESKTOP_API/status")
+
+            DESKTOP=$(jq -r '.desktop // "unknown"' <<< "$STATUS_JSON")
+
+            echo "Desktop attempt $attempt: $DESKTOP"
+
+            if [ "$DESKTOP" = "ready" ]; then
+              DESKTOP_READY=true
+              break
+            fi
+
+            if [ "$DESKTOP" = "failed" ]; then
+              echo "::error::Desktop startup failed."
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          unset DESKTOP_TOKEN TOKEN_JSON DESKTOP_AUTH
+
+          if [ "$DESKTOP_READY" != true ]; then
+            echo "::error::VNC desktop did not become ready."
+            exit 1
+          fi
+
+          echo "=================================="
+          echo " VPS RECOVERY SUCCESSFUL"
+          echo " Sandbox: $SANDBOX_ID"
+          echo " Desktop: READY"
+          echo " VNC: RUNNING"
+          echo "=================================="
